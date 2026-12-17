@@ -1,0 +1,147 @@
+import 'dart:async';
+import 'dart:math';
+import 'package:sensors_plus/sensors_plus.dart';
+
+enum DanceAlarmState { idle, armed, ringingLocked, unlocked }
+
+class DanceScoreConfig {
+  final int targetPoints;
+  final double accelThreshold;     // 有效加速度門檻
+  final double gyroThreshold;      // 有效轉動門檻（加強全身/轉身動作感應）
+  final Duration pulseCooldown;    // 兩次計分脈衝最短間隔
+  final Duration comboWindow;      // 連續動作 combo 判定時間窗
+
+  const DanceScoreConfig({
+    this.targetPoints = 200,
+    this.accelThreshold = 4.5,
+    this.gyroThreshold = 1.8,
+    this.pulseCooldown = const Duration(milliseconds: 180),
+    this.comboWindow = const Duration(milliseconds: 900),
+  });
+}
+
+class DanceAlarmEngine {
+  final DanceScoreConfig config;
+
+  DanceAlarmState _state = DanceAlarmState.idle;
+  int _currentPoints = 0;
+  DateTime? _lastPulseAt;
+  DateTime? _lastValidMoveAt;
+  int _comboStreak = 0;
+
+  double _latestGyroMag = 0.0;
+  StreamSubscription<UserAccelerometerEvent>? _accelSub;
+  StreamSubscription<GyroscopeEvent>? _gyroSub;
+
+  final _pointsController = StreamController<int>.broadcast();
+  final _stateController = StreamController<DanceAlarmState>.broadcast();
+
+  DanceAlarmEngine({this.config = const DanceScoreConfig()});
+
+  Stream<int> get pointsStream => _pointsController.stream;
+  Stream<DanceAlarmState> get stateStream => _stateController.stream;
+  int get currentPoints => _currentPoints;
+  DanceAlarmState get state => _state;
+
+  void armAlarm() {
+    _currentPoints = 0;
+    _comboStreak = 0;
+    _setState(DanceAlarmState.armed);
+  }
+
+  void startRingingAndTracking() {
+    _currentPoints = 0;
+    _comboStreak = 0;
+    _lastPulseAt = null;
+    _lastValidMoveAt = null;
+    _setState(DanceAlarmState.ringingLocked);
+
+    _gyroSub = gyroscopeEventStream(
+      samplingPeriod: SensorInterval.gameInterval, // 約 20ms
+    ).listen((event) {
+      _latestGyroMag = sqrt(
+        event.x * event.x + event.y * event.y + event.z * event.z,
+      );
+    });
+
+    _accelSub = userAccelerometerEventStream(
+      samplingPeriod: SensorInterval.gameInterval,
+    ).listen(_onUserAccel);
+  }
+
+  void _onUserAccel(UserAccelerometerEvent event) {
+    if (_state != DanceAlarmState.ringingLocked) return;
+
+    final accelMag = sqrt(
+      event.x * event.x + event.y * event.y + event.z * event.z,
+    );
+
+    final isStrongMove =
+        accelMag >= config.accelThreshold || _latestGyroMag >= config.gyroThreshold;
+    if (!isStrongMove) return;
+
+    final now = DateTime.now();
+    if (_lastPulseAt != null &&
+        now.difference(_lastPulseAt!) < config.pulseCooldown) {
+      return;
+    }
+
+    // 判斷是否處於連續跳舞節奏內
+    if (_lastValidMoveAt != null &&
+        now.difference(_lastValidMoveAt!) <= config.comboWindow) {
+      _comboStreak = min(_comboStreak + 1, 5);
+    } else {
+      _comboStreak = 1;
+    }
+
+    _lastPulseAt = now;
+    _lastValidMoveAt = now;
+
+    // 結合加速度與陀螺儀強度計算基礎分，再乘以輕量 combo 倍率
+    final rawIntensity = max(
+      (accelMag - config.accelThreshold) * 2.2,
+      (_latestGyroMag - config.gyroThreshold) * 3.0,
+    );
+    final baseGain = max(2, min(20, rawIntensity.round()));
+    final multiplier = 1.0 + (_comboStreak - 1) * 0.1; // 最高 1.4x
+    final gained = max(2, (baseGain * multiplier).round());
+
+    _currentPoints = min(config.targetPoints, _currentPoints + gained);
+    _pointsController.add(_currentPoints);
+
+    if (_currentPoints >= config.targetPoints) {
+      unlockAlarm();
+    }
+  }
+
+  void unlockAlarm() {
+    _stopSensors();
+    _setState(DanceAlarmState.unlocked);
+  }
+
+  void cancelOrReset() {
+    _stopSensors();
+    _currentPoints = 0;
+    _comboStreak = 0;
+    _pointsController.add(_currentPoints);
+    _setState(DanceAlarmState.idle);
+  }
+
+  void _stopSensors() {
+    _accelSub?.cancel();
+    _gyroSub?.cancel();
+    _accelSub = null;
+    _gyroSub = null;
+  }
+
+  void _setState(DanceAlarmState next) {
+    _state = next;
+    _stateController.add(next);
+  }
+
+  void dispose() {
+    _stopSensors();
+    _pointsController.close();
+    _stateController.close();
+  }
+}
